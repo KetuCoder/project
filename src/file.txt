@@ -1,0 +1,335 @@
+// fetch lambda code
+
+import json
+import boto3
+from boto3.dynamodb.conditions import Key
+
+dynamodb = boto3.resource('dynamodb')
+table = dynamodb.Table('ResumeMatches')  # replace with your table name
+
+def lambda_handler(event, context):
+    try:
+        # Fetch all items from DynamoDB
+        response = table.scan()
+        items = response.get('Items', [])
+
+        # Lambda response with CORS headers
+        return {
+            "statusCode": 200,
+            "headers": {
+                "Access-Control-Allow-Origin": "*",      # allows any origin (use your domain in production)
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Allow-Methods": "GET,OPTIONS"
+            },
+            "body": json.dumps(items)
+        }
+
+    except Exception as e:
+        return {
+            "statusCode": 500,
+            "headers": {
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Headers": "*",
+                "Access-Control-Allow-Methods": "GET,OPTIONS"
+            },
+            "body": json.dumps({"error": str(e)})
+        }
+
+
+// resumeparser lambda code
+
+import json
+import boto3
+import re
+import base64
+import uuid
+from collections import Counter
+from math import sqrt
+
+# AWS clients
+s3 = boto3.client('s3')
+textract = boto3.client('textract')
+dynamodb = boto3.resource('dynamodb')
+
+# DynamoDB table for storing parsed resumes
+DDB_TABLE = "ResumeMatches"
+
+# Predefined jobs & skills
+JOB_SKILLS = {
+    "Software Engineer": ["python", "java", "git", "docker", "aws", "api"],
+    "Data Scientist": ["python", "pandas", "numpy", "machine learning", "sql"],
+    "Frontend Developer": ["react", "javascript", "html", "css", "tailwind"],
+    "Backend Developer": ["node", "express", "aws", "lambda", "dynamodb"],
+    "DevOps Engineer": ["jenkins", "terraform", "docker", "kubernetes", "aws"],
+    "Project Manager": ["agile", "scrum", "jira", "leadership", "planning"]
+}
+
+# --- Helper Functions ---
+
+def cosine_similarity(a, b):
+    """Calculate cosine similarity percentage between two word lists"""
+    a_words = Counter(a)
+    b_words = Counter(b)
+    inter = set(a_words.keys()) & set(b_words.keys())
+    num = sum(a_words[x] * b_words[x] for x in inter)
+    denom = sqrt(sum(v ** 2 for v in a_words.values())) * sqrt(sum(v ** 2 for v in b_words.values()))
+    return round((num / denom) * 100, 2) if denom else 0
+
+def extract_text_from_pdf(bucket=None, key=None, file_bytes=None):
+    """Extract text from PDF using Textract"""
+    if bucket and key:
+        resp = textract.detect_document_text(Document={'S3Object': {'Bucket': bucket, 'Name': key}})
+    elif file_bytes:
+        resp = textract.detect_document_text(Document={'Bytes': file_bytes})
+    else:
+        raise ValueError("No PDF input provided")
+    
+    text = " ".join([b['Text'] for b in resp['Blocks'] if b['BlockType'] == 'LINE'])
+    return text.lower()
+
+def extract_skills(text):
+    """Return only recognized skills present in the text"""
+    words = re.findall(r'\b[a-zA-Z]{3,}\b', text)
+    all_skills = {s.lower() for skills in JOB_SKILLS.values() for s in skills}
+    return [w for w in words if w.lower() in all_skills]
+
+def cors_headers():
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "OPTIONS,GET,POST",
+        "Access-Control-Allow-Headers": "Content-Type"
+    }
+
+def response(status, body):
+    return {
+        "statusCode": status,
+        "headers": cors_headers(),
+        "body": json.dumps(body)
+    }
+
+# --- Lambda Handler ---
+def lambda_handler(event, context):
+    try:
+        # Handle CORS preflight
+        if event.get('httpMethod') == 'OPTIONS':
+            return response(200, {"message": "CORS preflight OK"})
+
+        table = dynamodb.Table(DDB_TABLE)
+
+        # Handle GET: return all parsed resume matches
+        if event.get('httpMethod') == 'GET':
+            items = table.scan().get('Items', [])
+            return response(200, items)
+
+        # Handle POST or S3-triggered resume parsing
+        bucket = key = file_bytes = None
+        candidate_name = "unknown"
+
+        # Case 1: S3 trigger
+        if 'Records' in event and event['Records'][0].get('s3'):
+            record = event['Records'][0]['s3']
+            bucket = record['bucket']['name']
+            key = record['object']['key']
+            candidate_name = key.split("/")[-1]
+
+        # Case 2: API Gateway POST
+        elif event.get('body'):
+            try:
+                body = json.loads(event['body'])
+                file_base64 = body.get('file')
+                candidate_name = body.get('filename', "candidate.pdf")
+                if not file_base64:
+                    return response(400, {"error": "Missing 'file' in request body"})
+                file_bytes = base64.b64decode(file_base64)
+            except Exception as e:
+                return response(400, {"error": "Invalid input format", "details": str(e)})
+
+        else:
+            return response(400, {"error": "No valid input found"})
+
+        # Extract text & skills
+        text = extract_text_from_pdf(bucket, key, file_bytes)
+        skills = extract_skills(text)
+
+        # Match jobs
+        matched_jobs = []
+        for role, req_skills in JOB_SKILLS.items():
+            score = cosine_similarity(skills, req_skills)
+            matched_jobs.append({"designation": role, "score": score})
+        matched_jobs.sort(key=lambda x: x["score"], reverse=True)
+
+        # Create result object
+        result = {
+            "id": str(uuid.uuid4()),  # unique ID for DynamoDB
+            "candidate": candidate_name,
+            "skills": skills,
+            "matched_jobs": matched_jobs,
+            "best_match": matched_jobs[0]['designation'] if matched_jobs else None
+        }
+
+        # Save result to DynamoDB
+        print("Saving result to DynamoDB:", result)
+        table.put_item(Item=result)
+
+        return response(200, result)
+
+    except Exception as e:
+        print("Error:", str(e))
+        return response(500, {"error": str(e)})
+
+// upload to s3
+
+import json
+import boto3
+import base64
+import os
+from datetime import datetime
+
+s3 = boto3.client('s3')
+BUCKET_NAME = "uploadtos3-project"
+
+def lambda_handler(event, context):
+    try:
+        # ✅ Handle CORS preflight (OPTIONS request)
+        if event['httpMethod'] == 'OPTIONS':
+            return {
+                "statusCode": 200,
+                "headers": cors_headers(),
+                "body": json.dumps({"message": "CORS preflight OK"})
+            }
+
+        # ✅ Ensure it's a POST request
+        if event['httpMethod'] != 'POST':
+            return {
+                "statusCode": 405,
+                "headers": cors_headers(),
+                "body": json.dumps({"error": "Method not allowed"})
+            }
+
+        # Get file data (binary base64)
+        body = event.get('body')
+        if not body:
+            return response(400, {"error": "Missing file data"})
+
+        if event.get("isBase64Encoded", False):
+            file_bytes = base64.b64decode(body)
+        else:
+            file_bytes = body.encode('utf-8')
+
+        # Generate unique filename
+        filename = f"resume_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.pdf"
+        s3_key = f"resumes/{filename}"
+
+        # Upload to S3
+        s3.put_object(Bucket=BUCKET_NAME, Key=s3_key, Body=file_bytes, ContentType="application/pdf")
+
+        result = {
+            "message": "File uploaded successfully",
+            "bucket": BUCKET_NAME,
+            "key": s3_key
+        }
+
+        return {
+            "statusCode": 200,
+            "headers": cors_headers(),
+            "body": json.dumps(result)
+        }
+
+    except Exception as e:
+        print("Error:", str(e))
+        return {
+            "statusCode": 500,
+            "headers": cors_headers(),
+            "body": json.dumps({"error": str(e)})
+        }
+
+
+def cors_headers():
+    """Add CORS headers for frontend"""
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "OPTIONS,POST,GET",
+        "Access-Control-Allow-Headers": "Content-Type"
+    }
+
+
+def response(status, body):
+    return {
+        "statusCode": status,
+        "headers": cors_headers(),
+        "body": json.dumps(body)
+    }
+
+
+// sign up 
+
+import json
+import boto3
+import uuid
+from datetime import datetime
+import hashlib
+
+dynamodb = boto3.resource('dynamodb')
+TABLE_NAME = "Recruiters"  # Make sure this DynamoDB table exists
+
+def lambda_handler(event, context):
+    try:
+        # ✅ Handle CORS preflight
+        if event['httpMethod'] == 'OPTIONS':
+            return {
+                "statusCode": 200,
+                "headers": cors_headers(),
+                "body": json.dumps({"message": "CORS preflight OK"})
+            }
+
+        # ✅ Ensure it's a POST request
+        if event['httpMethod'] != 'POST':
+            return response(405, {"error": "Method not allowed"})
+
+        # ✅ Parse body
+        body = json.loads(event.get('body', '{}'))
+        name = body.get('name')
+        email = body.get('email')
+        password = body.get('password')
+
+        if not (name and email and password):
+            return response(400, {"error": "All fields (name, email, password) are required"})
+
+        # ✅ Hash password (basic SHA256 for demonstration)
+        password_hash = hashlib.sha256(password.encode()).hexdigest()
+
+        # ✅ Create user record
+        user_id = str(uuid.uuid4())
+        recruiter_data = {
+            "user_id": user_id,
+            "name": name,
+            "email": email.lower(),
+            "password_hash": password_hash,
+            "created_at": datetime.utcnow().isoformat()
+        }
+
+        # ✅ Save to DynamoDB
+        table = dynamodb.Table(TABLE_NAME)
+        table.put_item(Item=recruiter_data)
+
+        return response(200, {"message": "Signup successful", "user_id": user_id})
+
+    except Exception as e:
+        print("Error:", str(e))
+        return response(500, {"error": str(e)})
+
+
+# ✅ Helper functions
+def cors_headers():
+    return {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "OPTIONS,POST,GET",
+        "Access-Control-Allow-Headers": "Content-Type"
+    }
+
+def response(status, body):
+    return {
+        "statusCode": status,
+        "headers": cors_headers(),
+        "body": json.dumps(body)
+    }
